@@ -1,22 +1,22 @@
 # Expat Junk remaining audit findings
 
-Updated October 21, 2026. This document tracks outstanding issues and validation
+Updated December 14, 2026. This document tracks outstanding issues and validation
 work only; completed changes have been removed.
 
 ## Remaining priorities
 
 | Priority | Problem and consequence | Next change |
 | --- | --- | --- |
-| Medium | The cache is an unbounded JSON map rewritten on each insertion; multiple app instances can overwrite each other's entries. Settings/secrets likewise do not merge concurrent instance edits. | Use per-entry cache files or transactional storage with eviction, privacy controls and persistence diagnostics. Keep project saves independent of cache failures. |
-| Medium | Each API call creates a new HTTP client. There is no retry/backoff policy, quota progress, or network cancellation. Discarding a worker's result does not cancel an already-sent request. | Reuse provider clients and define bounded retries for transient statuses, honoring Retry-After. Add batch cancellation and request-size limits. |
-| Medium | Projects refer to an absolute source path. Fingerprints detect changed content but do not help locate a moved file. Legacy projects also have unknown translation provenance and no historical source fingerprint. | Add source relinking and save-time relative paths or portable projects; show unknown provenance for legacy results. |
-| Medium | Translations are raster overlays: translated text cannot be searched or selected, and original source text remains underneath. Export is not redaction. | Decide whether to add an accessible/searchable translation layer and a separate explicit redaction mode. |
-| Lower | The app has no password-entry workflow, bookmark navigation or UserUnit support. Upstream metadata exposes outlines but the adapter currently uses only page labels. | Extend the document/provider UI around typed errors and upstream metadata. |
-| Lower | macOS entitlements allow executable memory without an established requirement. | Reduce signing entitlements after testing signed bundles. |
+| Medium | The cache is an unbounded JSON map rewritten on each insertion; multiple app instances can overwrite each other's entries. Settings/secrets likewise do not merge concurrent instance edits. | Use per-entry cache files or SQLite/transactional storage with size/LRU eviction. |
+| Medium | Translation HTTP calls have no retry/backoff policy, quota progress, or in-flight network cancellation. Discarding a worker's result does not abort an already-sent HTTP request. | Define bounded retries for transient statuses (honoring `Retry-After`), add batch cancellation, and enforce request-size limits. |
+| Medium | Simplified and Traditional Chinese are selectable in the language picker, but only `NotoSansJP` and `NotoSansKR` are bundled; non-overlapping SC/TC glyphs render as missing-glyph boxes. | Bundle dedicated Simplified/Traditional Chinese fallback fonts (or subset CJK faces) and add SC/TC shaping assertions. |
+| Medium | Projects refer to an absolute source path. Fingerprints warn on changed content, but moved source files still fail to open without a relink dialog. Legacy projects lack translation provenance. | Add an interactive source-relinking prompt and optional relative paths on save; display unknown provenance explicitly for legacy results. |
+| Medium | Translations are raster overlays: translated text cannot be searched or selected, and original source text remains underneath. Export is not redaction. | Decide whether to add an accessible/searchable translation text layer and a separate explicit redaction mode. |
+| Lower | The app has no interactive PDF password-entry prompt, bookmark navigation, or `UserUnit` != 1 support, and `LazyDocument` lacks a byte-slice image constructor (causing images to be read twice on open). | Extend upstream `junk-libs` and the document UI around password prompts, `UserUnit` scaling, outlines, and `LazyDocument::from_image_bytes`. |
 
 The next substantial investment should be real-document evaluation, manual source
-correction, and transactional cache storage. Keep the existing GUI and shared
-rendering boundaries.
+correction, Chinese font coverage, and transactional cache storage. Keep the
+existing GUI and shared rendering boundaries.
 For translation quality, build a small Japanese/English evaluation corpus covering
 forms, labels, tables, vertical text, ambiguity, numbers and names. Compare providers
 on reviewed outputs and cost/latency before claiming a quality winner. Supplying

@@ -167,8 +167,9 @@ impl Language {
 pub struct Settings {
     pub backend: Backend,
     pub target_lang: String,
-    /// Optional document context / terminology sent to Gemini and DeepL.
-    #[serde(default)]
+    /// Optional per-document context / terminology sent to Gemini and DeepL.
+    /// Omitted from `settings.json` when empty; retained for `.expj` provenance.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub context: String,
     /// OCR source language as a Tesseract code (e.g. `eng`, `jpn`, `deu`). Only
     /// used for the OCR fallback on pages with no text layer; the matching
@@ -196,25 +197,47 @@ impl Settings {
             .map(|d| d.config_dir().join("settings.json"))
     }
 
-    /// Load settings from the platform config dir, or defaults if absent/unreadable.
-    pub fn load() -> Self {
-        Self::config_path()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+    /// Load settings from the platform config dir, returning defaults plus a
+    /// warning if the file exists but cannot be read or parsed.
+    pub fn load() -> (Self, Option<String>) {
+        let Some(path) = Self::config_path() else {
+            return (Self::default(), None);
+        };
+        Self::load_from(&path)
     }
 
-    /// Persist settings to the platform config dir (best-effort).
-    pub fn save(&self) {
-        let Some(path) = Self::config_path() else {
-            return;
+    pub(crate) fn load_from(path: &std::path::Path) -> (Self, Option<String>) {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Self::default(), None),
+            Err(e) => {
+                return (
+                    Self::default(),
+                    Some(format!("Reading {}: {e}", path.display())),
+                );
+            }
         };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        match serde_json::from_slice(&bytes) {
+            Ok(settings) => (settings, None),
+            Err(e) => (
+                Self::default(),
+                Some(format!("Parsing {}: {e}", path.display())),
+            ),
         }
-        if let Ok(json) = serde_json::to_vec_pretty(self) {
-            let _ = crate::persistence::write(&path, &json);
-        }
+    }
+
+    /// Persist settings to the platform config dir.
+    pub fn save(&self) -> Result<()> {
+        let Some(path) = Self::config_path() else {
+            anyhow::bail!("no config directory available");
+        };
+        self.save_to(&path)
+    }
+
+    pub(crate) fn save_to(&self, path: &std::path::Path) -> Result<()> {
+        let json = serde_json::to_vec_pretty(self)?;
+        crate::persistence::write(path, &json)?;
+        Ok(())
     }
 }
 
@@ -222,10 +245,20 @@ impl Settings {
 /// overrides everything (handy for dev); otherwise it comes from the local
 /// secrets store, set via the Settings window.
 pub fn load_api_key(secrets: &crate::secrets::Secrets, backend: &Backend) -> Result<String> {
-    if let Ok(key) = std::env::var("EXPAT_JUNK_API_KEY")
-        && !key.is_empty()
-    {
-        return Ok(key);
+    load_api_key_with_env(
+        secrets,
+        backend,
+        std::env::var("EXPAT_JUNK_API_KEY").ok().as_deref(),
+    )
+}
+
+fn load_api_key_with_env(
+    secrets: &crate::secrets::Secrets,
+    backend: &Backend,
+    env_override: Option<&str>,
+) -> Result<String> {
+    if let Some(trimmed) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(trimmed.to_owned());
     }
     secrets
         .get(backend.secret_id())
@@ -236,4 +269,64 @@ pub fn load_api_key(secrets: &crate::secrets::Secrets, backend: &Backend) -> Res
                 backend.provider_label()
             )
         })
+}
+
+impl Language {
+    /// ISO-639 code matching an OCR (Tesseract) code, if known.
+    pub fn iso_for_ocr(code: &str) -> Option<&'static str> {
+        LANGUAGES.iter().find(|l| l.ocr == code).map(|l| l.iso)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_round_trip_and_report_corrupt_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+
+        let (defaults, warning) = Settings::load_from(&path);
+        assert!(warning.is_none());
+        assert_eq!(defaults, Settings::default());
+
+        let custom = Settings {
+            target_lang: "ja".into(),
+            source_lang: "jpn".into(),
+            ..Settings::default()
+        };
+        custom.save_to(&path).unwrap();
+        // Empty context must not clutter settings.json.
+        let saved_json = std::fs::read_to_string(&path).unwrap();
+        assert!(!saved_json.contains("\"context\""));
+
+        let (reloaded, warning) = Settings::load_from(&path);
+        assert!(warning.is_none());
+        assert_eq!(reloaded, custom);
+
+        std::fs::write(&path, b"not json").unwrap();
+        let (_, warning) = Settings::load_from(&path);
+        assert!(warning.is_some());
+    }
+
+    #[test]
+    fn load_api_key_trims_env_override_and_falls_back_when_blank() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut secrets, _) = crate::secrets::Secrets::load_from(dir.path().join("secrets.json"));
+        let backend = Backend::TesseractText {
+            api: TextApi::DeepL,
+        };
+        assert!(load_api_key_with_env(&secrets, &backend, None).is_err());
+
+        secrets.set("deepl", "stored-key:fx".into()).unwrap();
+        assert_eq!(
+            load_api_key_with_env(&secrets, &backend, Some("   \n")).unwrap(),
+            "stored-key:fx"
+        );
+        assert_eq!(
+            load_api_key_with_env(&secrets, &backend, Some("  env-key:fx\n")).unwrap(),
+            "env-key:fx"
+        );
+    }
 }

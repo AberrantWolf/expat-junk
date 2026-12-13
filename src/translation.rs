@@ -4,7 +4,7 @@ use crate::translate::TranslationResult;
 
 /// How a region's source text was obtained — shown as a badge so the user knows
 /// what is being sent to translate.
-#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SourceMethod {
     /// Pulled from the PDF text layer (`char_boxes`).
     TextLayer,
@@ -15,7 +15,7 @@ pub enum SourceMethod {
 }
 
 /// Horizontal alignment for the overlaid translation text.
-#[derive(Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum Justify {
     #[default]
     Left,
@@ -27,7 +27,7 @@ pub enum Justify {
 /// `Cw` (reads top-to-bottom, head tilted right) is the margin/spine/label norm
 /// and the default when rotating; `Ccw` (reads bottom-to-top, head tilted left)
 /// is the chart axis-label norm.
-#[derive(Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum Rotate {
     #[default]
     None,
@@ -85,12 +85,35 @@ pub struct Translated {
 }
 
 impl Translated {
-    /// Whether this result matches the current translation settings.
+    /// Whether this result matches the current translation settings that actually
+    /// affect how this region was produced.
     pub fn is_current(&self, settings: &crate::config::Settings) -> bool {
         // Preserve the behavior of legacy projects with unknown provenance.
-        self.settings
-            .as_ref()
-            .is_none_or(|previous| previous == settings)
+        let Some(previous) = &self.settings else {
+            return true;
+        };
+        if previous.backend != settings.backend || previous.target_lang != settings.target_lang {
+            return false;
+        }
+        // Google Cloud Translation v2 ignores document context.
+        let uses_context = !matches!(
+            settings.backend,
+            crate::config::Backend::TesseractText {
+                api: crate::translate::TextApi::Google
+            }
+        );
+        if uses_context && previous.context != settings.context {
+            return false;
+        }
+        if self.method == SourceMethod::Ocr && previous.source_lang != settings.source_lang {
+            return false;
+        }
+        if self.method == SourceMethod::TextLayer
+            && previous.reading_direction != settings.reading_direction
+        {
+            return false;
+        }
+        true
     }
 
     /// The user's edit if present, else the machine translation.
@@ -99,5 +122,60 @@ impl Translated {
             .text
             .as_deref()
             .unwrap_or(&self.result.translation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Backend, Settings};
+    use crate::translate::{TextApi, TranslationResult};
+
+    fn translated(method: SourceMethod, settings: Settings) -> Translated {
+        Translated {
+            result: TranslationResult {
+                source_text: "src".into(),
+                translation: "dst".into(),
+                alternatives: Vec::new(),
+                explanation: None,
+            },
+            method,
+            style: RegionStyle::default(),
+            settings: Some(settings),
+        }
+    }
+
+    #[test]
+    fn is_current_ignores_settings_that_do_not_affect_the_translation() {
+        let base = Settings::default();
+        let vision = translated(SourceMethod::ImageOnly, base.clone());
+        let mut changed = base.clone();
+        changed.source_lang = "jpn".into();
+        changed.reading_direction = junk_libs_platen::reading_order::Direction::RightToLeft;
+        assert!(vision.is_current(&changed));
+
+        changed.context = "Legal form".into();
+        assert!(!vision.is_current(&changed));
+
+        let google_settings = Settings {
+            backend: Backend::TesseractText {
+                api: TextApi::Google,
+            },
+            ..Settings::default()
+        };
+        let google_text = translated(SourceMethod::TextLayer, google_settings.clone());
+        let mut google_changed = google_settings.clone();
+        google_changed.context = "Ignored by Google v2".into();
+        google_changed.source_lang = "jpn".into();
+        assert!(google_text.is_current(&google_changed));
+
+        google_changed.reading_direction =
+            junk_libs_platen::reading_order::Direction::VerticalRightToLeft;
+        assert!(!google_text.is_current(&google_changed));
+
+        let ocr_region = translated(SourceMethod::Ocr, google_settings.clone());
+        let mut ocr_changed = google_settings;
+        ocr_changed.source_lang = "jpn".into();
+        assert!(!ocr_region.is_current(&ocr_changed));
     }
 }

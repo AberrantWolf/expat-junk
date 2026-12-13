@@ -5,5 +5,5 @@ Comment=Translate PDFs and images region by region
 Exec=expat-junk %f
 Icon=expat-junk
 Categories=Office;Graphics;Utility;
-MimeType=application/pdf;image/png;image/jpeg;image/webp;image/tiff;
+MimeType=application/pdf;image/png;image/jpeg;image/webp;image/tiff;application/x-expat-junk-project;
 Terminal=false

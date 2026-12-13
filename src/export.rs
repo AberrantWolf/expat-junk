@@ -1,25 +1,25 @@
 //! Export: write a translated PDF.
 //!
 //! Two strategies, chosen by source type in [`export`]:
-//! - **Vector-preserving** ([`export_vector`], PDF sources): load the original
-//!   with `lopdf` and overlay each translated region as an opaque image patch
-//!   (background-matched fill + the translated text). The original page's vector
-//!   text/graphics stay untouched — only the covered source regions become
-//!   raster. Default for PDFs.
-//! - **Full raster** ([`export_raster`], image sources): bake the cover boxes +
-//!   text onto the page raster and embed each page full-size via `printpdf`.
+//! - **Vector-preserving** (`export_vector`, PDF sources): load the original
+//!   from the in-memory PDF bytes with `lopdf` and overlay each translated
+//!   region as an opaque image patch (background-matched fill + the translated
+//!   text). The original page's vector text/graphics stay untouched — only the
+//!   covered source regions become raster.
+//! - **Full raster** (`export_raster`, image sources): composite transparent
+//!   pixels over white, bake the cover boxes + text onto each page raster, and
+//!   embed each page full-size directly via `lopdf`.
 //!
 //! Both use the shared Unicode shaping/raster engine with explicit Noto fallback
-//! fonts, bidi layout, wrapping and auto-fit. Background matching is a
-//! flat fill, so photo/textured backgrounds show a seam ("no loss if we can't").
+//! fonts, bidi layout, wrapping and auto-fit. Background matching is a flat fill,
+//! so photo/textured backgrounds may show a faint seam.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use image::{Rgba, RgbaImage};
 use lopdf::{Dictionary, Object, Stream};
-use printpdf::{Mm, Op, PdfDocument, PdfPage, PdfSaveOptions, Pt, RawImage, XObjectTransform};
 
 use junk_libs_raster::{PixelRect, sample_background};
 
@@ -41,11 +41,7 @@ pub fn export(
         !same_file(source_path, out_path),
         "export destination must differ from the source document"
     );
-    doc.verify_source(source_path)?;
-    let is_pdf = source_path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
-    if is_pdf {
+    if doc.is_pdf() {
         export_vector(doc, source_path, results, out_path)
     } else {
         export_raster(doc, results, out_path)
@@ -53,27 +49,29 @@ pub fn export(
 }
 
 /// Overlay translated regions onto the original PDF, keeping its vector content.
-/// Each region becomes an opaque image patch (background-matched fill + the
-/// translated text) placed in the displayed CropBox, accounting for inherited
-/// page geometry, offsets and rotation. Resources are detached before editing.
-pub fn export_vector(
+/// Loads directly from the document's in-memory PDF bytes so export never
+/// re-reads or races with the source file on disk.
+fn export_vector(
     doc: &Document,
     source_path: &Path,
     results: &HashMap<RegionId, Translated>,
     out_path: &Path,
 ) -> Result<()> {
-    doc.verify_source(source_path)?;
-
-    let mut pdf = lopdf::Document::load(source_path)
+    let pdf_bytes = doc
+        .pdf_bytes()
+        .context("vector export requires a PDF source document")?;
+    let mut pdf = lopdf::Document::load_mem(&pdf_bytes)
         .with_context(|| format!("loading source PDF {}", source_path.display()))?;
-    anyhow::ensure!(
-        !same_file(source_path, out_path),
-        "export destination must differ from the source document"
-    );
+    if pdf.is_encrypted() {
+        // Many official forms carry an owner password with an empty user password.
+        // Decrypt in memory so newly added overlay streams are not corrupted.
+        pdf.decrypt("")
+            .context("source PDF is password-encrypted and cannot be modified for vector export")?;
+    }
     let page_ids: Vec<lopdf::ObjectId> = pdf.get_pages().into_values().collect();
     anyhow::ensure!(
         page_ids.len() == doc.pages.len(),
-        "source PDF page count changed; reopen the document before exporting"
+        "source PDF page count mismatch between renderer and exporter"
     );
 
     let mut overlay_n = 0u32;
@@ -93,12 +91,13 @@ pub fn export_vector(
         let displayed = geometry.displayed_size();
         anyhow::ensure!(
             (displayed.0 - page.size.0).abs() < 0.1 && (displayed.1 - page.size.1).abs() < 0.1,
-            "source PDF geometry changed or is unsupported; reopen the document before exporting"
+            "source PDF geometry is unsupported for vector export"
         );
         prepare_page(&mut pdf, page_id)?;
         let scale_x = page.bitmap.width() as f32 / page.size.0;
         let scale_y = page.bitmap.height() as f32 / page.size.1;
 
+        let mut page_ops = String::new();
         for region in doc.regions.iter().filter(|r| r.page == page_index) {
             let Some(t) = results.get(&region.id) else {
                 continue;
@@ -125,9 +124,21 @@ pub fn export_vector(
                 .with_context(|| format!("adding overlay to page {page_index}"))?;
 
             let [a, b, c, d, e, f] = geometry.patch_matrix(region.rect);
-            let ops = format!("q {a:.5} {b:.5} {c:.5} {d:.5} {e:.5} {f:.5} cm /{name} Do Q\n");
-            pdf.add_page_contents(page_id, ops.into_bytes())
-                .with_context(|| format!("drawing overlay on page {page_index}"))?;
+            use std::fmt::Write as _;
+            let _ = writeln!(
+                page_ops,
+                "q {a:.5} {b:.5} {c:.5} {d:.5} {e:.5} {f:.5} cm /{name} Do Q"
+            );
+        }
+        if !page_ops.is_empty() {
+            let mut stream = Stream::new(Dictionary::new(), page_ops.into_bytes());
+            let _ = stream.compress();
+            let stream_id = pdf.add_object(stream);
+            let page_dict = pdf.get_object_mut(page_id)?.as_dict_mut()?;
+            match page_dict.get_mut(b"Contents") {
+                Ok(Object::Array(arr)) => arr.push(Object::Reference(stream_id)),
+                _ => anyhow::bail!("expected prepared Contents array on page {page_index}"),
+            }
         }
     }
 
@@ -138,11 +149,26 @@ pub fn export_vector(
     Ok(())
 }
 
-fn same_file(a: &Path, b: &Path) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => a == b,
+/// Compare two paths after resolving existing directories and symlinks, even when
+/// one path (`out_path`) does not exist on disk yet.
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
+    normalize_for_compare(a) == normalize_for_compare(b)
+}
+
+fn normalize_for_compare(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
     }
+    if let Some(name) = path.file_name() {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        if let Ok(canonical_parent) = std::fs::canonicalize(parent) {
+            return canonical_parent.join(name);
+        }
+    }
+    path.to_path_buf()
 }
 
 /// Resolve the nearest page-tree property, including indirect values.
@@ -176,12 +202,12 @@ impl PageGeometry {
                 .map(|o| {
                     let array = o.as_array()?;
                     anyhow::ensure!(array.len() == 4, "invalid PDF page box");
-                    Ok([
-                        array[0].as_float()?,
-                        array[1].as_float()?,
-                        array[2].as_float()?,
-                        array[3].as_float()?,
-                    ])
+                    let x0 = pdf.dereference(&array[0])?.1.as_float()?;
+                    let y0 = pdf.dereference(&array[1])?.1.as_float()?;
+                    let x1 = pdf.dereference(&array[2])?.1.as_float()?;
+                    let y1 = pdf.dereference(&array[3])?.1.as_float()?;
+                    // ISO 32000-1 §7.9.5 allows any two diagonally opposite corners.
+                    Ok([x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)])
                 })
                 .transpose()
         };
@@ -239,6 +265,34 @@ impl PageGeometry {
     }
 }
 
+/// Count graphics-state save/restore (`q` / `Q`) imbalance in a page's existing
+/// content stream so `prepare_page` can push enough outer `q` guards and pop
+/// every unclosed `q` (including clipping paths and CTMs) back to depth 0.
+fn graphics_stack_guards(pdf: &lopdf::Document, id: lopdf::ObjectId) -> (usize, usize) {
+    const MAX_PAGE_DECOMPRESS: usize = 32 * 1024 * 1024;
+    let Ok(raw) = pdf.get_page_content_with_limit(id, MAX_PAGE_DECOMPRESS) else {
+        return (1, 1);
+    };
+    let Ok(decoded) = lopdf::content::Content::decode(&raw) else {
+        return (1, 1);
+    };
+    let mut depth = 0i64;
+    let mut min_depth = 0i64;
+    for op in &decoded.operations {
+        match op.operator.as_str() {
+            "q" => depth += 1,
+            "Q" => {
+                depth -= 1;
+                min_depth = min_depth.min(depth);
+            }
+            _ => {}
+        }
+    }
+    let prefix_qs = (1 - min_depth).clamp(1, 256) as usize;
+    let suffix_qs = (prefix_qs as i64 + depth).clamp(1, 512) as usize;
+    (prefix_qs, suffix_qs)
+}
+
 fn prepare_page(pdf: &mut lopdf::Document, id: lopdf::ObjectId) -> Result<()> {
     let mut resources = inherited(pdf, id, b"Resources")?
         .map(|o| o.as_dict().cloned())
@@ -251,9 +305,16 @@ fn prepare_page(pdf: &mut lopdf::Document, id: lopdf::ObjectId) -> Result<()> {
         .transpose()?
         .unwrap_or_default();
     resources.set("XObject", xobjects);
+    let (prefix_qs, suffix_qs) = graphics_stack_guards(pdf, id);
+    let prefix_ops = "q\n".repeat(prefix_qs).into_bytes();
+    let mut suffix_ops = Vec::with_capacity(1 + suffix_qs * 2);
+    suffix_ops.push(b'\n');
+    for _ in 0..suffix_qs {
+        suffix_ops.extend_from_slice(b"Q\n");
+    }
     let existing = pdf.get_page_contents(id);
-    let prefix = pdf.add_object(Stream::new(Dictionary::new(), b"q\n".to_vec()));
-    let suffix = pdf.add_object(Stream::new(Dictionary::new(), b"\nQ\n".to_vec()));
+    let prefix = pdf.add_object(Stream::new(Dictionary::new(), prefix_ops));
+    let suffix = pdf.add_object(Stream::new(Dictionary::new(), suffix_ops));
     let mut contents = vec![Object::Reference(prefix)];
     contents.extend(existing.into_iter().map(Object::Reference));
     contents.push(Object::Reference(suffix));
@@ -272,21 +333,28 @@ fn effective_bg(t: &Translated, sample: impl FnOnce() -> Rgba<u8>) -> Rgba<u8> {
     }
 }
 
-/// Render a region's translated content (opaque background + styled text) to raw
-/// RGB at print resolution. Returns `(width, height, rgb_bytes)`.
-fn render_patch(w_pts: f32, h_pts: f32, bg: Rgba<u8>, t: &Translated) -> (u32, u32, Vec<u8>) {
+/// Canonical print-resolution (`200 DPI`) pixel dimensions and `px_per_pt` scale
+/// for vector PDF overlays. Shared with [`crate::viewer`] so PDF live preview
+/// and vector export compute identical line breaks and auto-fit font sizes.
+pub(crate) fn vector_patch_geometry(w_pts: f32, h_pts: f32) -> (u32, u32, f32) {
     const DPI: f32 = 200.0;
     let px_per_pt = (DPI / POINTS_PER_INCH)
         .min(junk_libs_platen::MAX_RENDER_DIMENSION as f32 / w_pts.max(h_pts).max(1.0));
     let pw = ((w_pts * px_per_pt).round() as u32).max(1);
     let ph = ((h_pts * px_per_pt).round() as u32).max(1);
-    let patch = render_region_patch(pw, ph, bg, t, px_per_pt);
+    (pw, ph, px_per_pt)
+}
 
-    let mut rgb = Vec::with_capacity((patch.width() * patch.height() * 3) as usize);
-    for p in patch.pixels() {
-        rgb.extend_from_slice(&[p[0], p[1], p[2]]);
-    }
-    (patch.width(), patch.height(), rgb)
+/// Render a region's translated content (opaque background + styled text) to raw
+/// RGB at print resolution. Returns `(width, height, rgb_bytes)`.
+fn render_patch(w_pts: f32, h_pts: f32, bg: Rgba<u8>, t: &Translated) -> (u32, u32, Vec<u8>) {
+    let (pw, ph, px_per_pt) = vector_patch_geometry(w_pts, h_pts);
+    let patch = render_region_patch(pw, ph, bg, t, px_per_pt);
+    let (width, height) = patch.dimensions();
+    let rgb = image::DynamicImage::ImageRgba8(patch)
+        .into_rgb8()
+        .into_raw();
+    (width, height, rgb)
 }
 
 /// Render a `w_px`×`h_px` opaque patch: a flat background fill plus the region's
@@ -360,18 +428,20 @@ fn add_image_xobject(pdf: &mut lopdf::Document, w: u32, h: u32, rgb: Vec<u8>) ->
 }
 
 /// Bake translations onto each page raster and write a full-raster multi-page PDF
-/// — used for image sources, which have no vector content to preserve.
-pub fn export_raster(
+/// directly via `lopdf` — used for image sources, which have no vector content.
+fn export_raster(
     doc: &Document,
     results: &HashMap<RegionId, Translated>,
     out_path: &Path,
 ) -> Result<()> {
-    let mut pdf = PdfDocument::new("expat-junk translation");
-    let mut pages = Vec::with_capacity(doc.pages.len());
+    let mut pdf = lopdf::Document::with_version("1.5");
+    let pages_id = pdf.new_object_id();
+    let mut kids = Vec::with_capacity(doc.pages.len());
 
     for page_index in 0..doc.pages.len() {
         let page = doc.render_page(page_index, 2.0)?;
-        let mut img = page.bitmap.clone();
+        let mut img = page.bitmap;
+        crate::document::composite_over_white(&mut img);
         let scale_x = img.width() as f32 / page.size.0;
         let scale_y = img.height() as f32 / page.size.1;
 
@@ -385,46 +455,58 @@ pub fn export_raster(
                 w: (region.rect.w * scale_x).round() as i64,
                 h: (region.rect.h * scale_y).round() as i64,
             };
-            // Raster preserves the page aspect, so scale_x ≈ scale_y; use it as
-            // the px-per-point scale for converting any explicit font size.
             bake_region(&mut img, rect, t, scale_x);
         }
 
-        let bitmap_w = img.width() as f32;
-        let raw = RawImage::from_dynamic_image(image::DynamicImage::ImageRgba8(img))
-            .map_err(|e| anyhow::anyhow!("embedding page {page_index}: {e}"))?;
-        let image_id = pdf.add_image(&raw);
+        let (img_w, img_h) = img.dimensions();
+        let rgb = image::DynamicImage::ImageRgba8(img).into_rgb8().into_raw();
+        let img_id = add_image_xobject(&mut pdf, img_w, img_h, rgb);
+        let ops = format!(
+            "q {:.5} 0 0 {:.5} 0 0 cm /Im1 Do Q\n",
+            page.size.0, page.size.1
+        );
+        let mut content = Stream::new(Dictionary::new(), ops.into_bytes());
+        let _ = content.compress();
+        let content_id = pdf.add_object(content);
 
-        // DPI that makes the bitmap exactly fill the page width; height follows
-        // because the raster preserves the page's aspect ratio.
-        let dpi = bitmap_w * POINTS_PER_INCH / page.size.0;
-        let ops = vec![Op::UseXobject {
-            id: image_id,
-            transform: XObjectTransform {
-                translate_x: Some(Pt(0.0)),
-                translate_y: Some(Pt(0.0)),
-                scale_x: Some(1.0),
-                scale_y: Some(1.0),
-                dpi: Some(dpi),
-                rotate: None,
-            },
-        }];
-        pages.push(PdfPage::new(
-            Mm(pt_to_mm(page.size.0)),
-            Mm(pt_to_mm(page.size.1)),
-            ops,
-        ));
+        let mut xobjects = Dictionary::new();
+        xobjects.set("Im1", Object::Reference(img_id));
+        let mut resources = Dictionary::new();
+        resources.set("XObject", Object::Dictionary(xobjects));
+        let mut page_dict = Dictionary::new();
+        page_dict.set("Type", Object::Name(b"Page".to_vec()));
+        page_dict.set("Parent", Object::Reference(pages_id));
+        page_dict.set(
+            "MediaBox",
+            Object::Array(vec![
+                0.into(),
+                0.into(),
+                page.size.0.into(),
+                page.size.1.into(),
+            ]),
+        );
+        page_dict.set("Resources", Object::Dictionary(resources));
+        page_dict.set("Contents", Object::Reference(content_id));
+        kids.push(Object::Reference(pdf.add_object(page_dict)));
     }
 
-    let bytes = pdf
-        .with_pages(pages)
-        .save(&PdfSaveOptions::default(), &mut Vec::new());
+    let mut pages_dict = Dictionary::new();
+    pages_dict.set("Type", Object::Name(b"Pages".to_vec()));
+    pages_dict.set("Count", Object::Integer(kids.len() as i64));
+    pages_dict.set("Kids", Object::Array(kids));
+    pdf.objects.insert(pages_id, Object::Dictionary(pages_dict));
+
+    let mut catalog = Dictionary::new();
+    catalog.set("Type", Object::Name(b"Catalog".to_vec()));
+    catalog.set("Pages", Object::Reference(pages_id));
+    let catalog_id = pdf.add_object(catalog);
+    pdf.trailer.set("Root", Object::Reference(catalog_id));
+
+    let mut bytes = Vec::new();
+    pdf.save_to(&mut bytes)
+        .context("serializing translated raster PDF")?;
     crate::persistence::write(out_path, &bytes)?;
     Ok(())
-}
-
-fn pt_to_mm(pt: f32) -> f32 {
-    pt / POINTS_PER_INCH * 25.4
 }
 
 /// Render the region's styled translation patch and composite it (opaque) over
@@ -435,13 +517,7 @@ fn bake_region(img: &mut RgbaImage, rect: PixelRect, t: &Translated, px_per_pt: 
     }
     let bg = effective_bg(t, || sample_background(img, rect));
     let patch = render_region_patch(rect.w as u32, rect.h as u32, bg, t, px_per_pt);
-    for (dx, dy, px) in patch.enumerate_pixels() {
-        let x = rect.x + dx as i64;
-        let y = rect.y + dy as i64;
-        if x >= 0 && y >= 0 && (x as u32) < img.width() && (y as u32) < img.height() {
-            img.put_pixel(x as u32, y as u32, *px);
-        }
-    }
+    image::imageops::replace(img, &patch, rect.x, rect.y);
 }
 
 #[cfg(test)]
@@ -467,15 +543,34 @@ mod tests {
     }
 
     #[test]
-    fn shapes_all_offered_scripts_and_wraps_cjk() {
+    fn shapes_bundled_scripts_and_wraps_cjk_onto_multiple_lines() {
         crate::fonts::with_renderer(|renderer| {
-            for text in [
+            let wrapped = renderer.render(
                 "これは改行のない長い日本語の文章です",
+                120,
+                80,
+                [255; 4],
+                [0, 0, 0, 255],
+                junk_libs_text::TextStyle {
+                    size_px: Some(16.0),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(wrapped.layout.missing_glyphs, 0);
+            assert!(!wrapped.layout.overflow);
+            assert!(
+                wrapped.layout.lines > 1,
+                "expected CJK text to wrap onto multiple lines, got {}",
+                wrapped.layout.lines
+            );
+
+            for text in [
                 "안녕하세요 세계",
                 "مرحبا بالعالم",
                 "שלום עולם",
                 "नमस्ते दुनिया",
                 "สวัสดีชาวโลก",
+                "Tiếng Việt",
             ] {
                 let output =
                     renderer.render(text, 120, 80, [255; 4], [0, 0, 0, 255], Default::default());
@@ -486,34 +581,57 @@ mod tests {
     }
 
     #[test]
-    fn vector_export_handles_inherited_geometry_resources_and_graphics_state() {
+    fn vector_export_handles_inherited_geometry_resources_and_unbalanced_graphics_state() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("source.pdf");
         let out = dir.path().join("translated.pdf");
-        for rotation in [0_i64, 90, 180, 270] {
+        for (rotation, stream_bytes) in [
+            (
+                0_i64,
+                &b"BT /F1 10 Tf 30 50 Td (Original) Tj ET 2 0 0 2 10 20 cm\n"[..],
+            ),
+            // Stray excess Q operators followed by a CTM shift.
+            (
+                90,
+                &b"BT /F1 10 Tf 30 50 Td (Original) Tj ET Q Q 2 0 0 2 80 90 cm\n"[..],
+            ),
+            // Unclosed q with an active 5x5 clipping path that would clip overlays
+            // if not popped back to initial depth.
+            (
+                180,
+                &b"BT /F1 10 Tf 30 50 Td (Original) Tj ET q 0 0 5 5 re W n q 3 0 0 3 0 0 cm\n"[..],
+            ),
+            (
+                270,
+                &b"BT /F1 10 Tf 30 50 Td (Original) Tj ET 2 0 0 2 10 20 cm\n"[..],
+            ),
+        ] {
             let mut pdf = lopdf::Document::with_version("1.5");
             let pages_id = pdf.new_object_id();
-            // An inherited font must survive creating local overlay resources.
-            let font_id = pdf.add_object(lopdf::dictionary! {"Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica"});
+            let font_id = pdf.add_object(lopdf::dictionary! {
+                "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica"
+            });
             let resources = lopdf::dictionary! {"Font" => lopdf::dictionary! {"F1" => font_id}};
-            // Leave a nonidentity CTM at the end; overlays must start from the
-            // initial graphics state. Original text remains selectable.
-            let content = pdf.add_object(Stream::new(
-                Dictionary::new(),
-                b"BT /F1 10 Tf 30 50 Td (Original) Tj ET 2 0 0 2 10 20 cm\n".to_vec(),
-            ));
+            let content = pdf.add_object(Stream::new(Dictionary::new(), stream_bytes.to_vec()));
             let page_id = pdf.add_object(
                 lopdf::dictionary! {"Type" => "Page", "Parent" => pages_id, "Contents" => content},
             );
             let second_id = pdf.add_object(
                 lopdf::dictionary! {"Type" => "Page", "Parent" => pages_id, "Contents" => content},
             );
-            pdf.objects.insert(pages_id, lopdf::dictionary! {
-                "Type" => "Pages", "Kids" => vec![page_id.into(), second_id.into()], "Count" => 2,
-                "MediaBox" => vec![10.into(), 20.into(), 230.into(), 320.into()],
-                "CropBox" => vec![20.into(), 40.into(), 220.into(), 280.into()],
-                "Rotate" => rotation, "Resources" => resources,
-            }.into());
+            pdf.objects.insert(
+                pages_id,
+                lopdf::dictionary! {
+                    "Type" => "Pages",
+                    "Kids" => vec![page_id.into(), second_id.into()],
+                    "Count" => 2,
+                    "MediaBox" => vec![10.into(), 20.into(), 230.into(), 320.into()],
+                    "CropBox" => vec![20.into(), 40.into(), 220.into(), 280.into()],
+                    "Rotate" => rotation,
+                    "Resources" => resources,
+                }
+                .into(),
+            );
             let catalog =
                 pdf.add_object(lopdf::dictionary! {"Type" => "Catalog", "Pages" => pages_id});
             pdf.trailer.set("Root", catalog);
@@ -537,16 +655,14 @@ mod tests {
                 },
             );
             let results = HashMap::from([(id, t)]);
-            assert!(export_vector(&doc, &src, &results, &src).is_err());
+            assert!(export(&doc, &src, &results, &src).is_err());
             assert_eq!(std::fs::read(&src).unwrap(), original_bytes);
-            export_vector(&doc, &src, &results, &out).unwrap();
+            export(&doc, &src, &results, &out).unwrap();
             let loaded = lopdf::Document::load(&out).unwrap();
             assert_eq!(loaded.get_pages().len(), 2);
             assert!(loaded.extract_text(&[1]).unwrap().contains("Original"));
             let rendered = junk_libs_platen::render_pdf(&out, 2.0).unwrap();
             let image = &rendered[0].image;
-            // Interior of the region, away from text: displayed geometry stays
-            // identical for all four page rotations and nonzero CropBox origins.
             let inside = image.get_pixel(150, 110);
             assert!(
                 inside[0] > 200 && inside[1] < 40,
@@ -558,9 +674,36 @@ mod tests {
     }
 
     #[test]
+    fn same_file_resolves_relative_and_symlinked_parents_for_new_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("doc.pdf");
+        std::fs::write(&src, b"pdf").unwrap();
+        let via_dot = dir.path().join(".").join("doc.pdf");
+        assert!(same_file(&src, &via_dot));
+        assert!(!same_file(&src, &dir.path().join("doc-translated.pdf")));
+    }
+
+    #[test]
+    fn page_geometry_normalizes_inverted_mediabox_corners() {
+        let mut pdf = lopdf::Document::with_version("1.5");
+        let pages_id = pdf.new_object_id();
+        let page_id = pdf.add_object(lopdf::dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 280.into(), 200.into(), 0.into()],
+        });
+        pdf.objects.insert(
+            pages_id,
+            lopdf::dictionary! {"Type" => "Pages", "Kids" => vec![page_id.into()], "Count" => 1}
+                .into(),
+        );
+        let geometry = PageGeometry::read(&pdf, page_id).unwrap();
+        assert_eq!(geometry.bounds, [0.0, 0.0, 200.0, 280.0]);
+        assert_eq!(geometry.displayed_size(), (200.0, 280.0));
+    }
+
+    #[test]
     fn patch_honors_style_overrides() {
-        // Edited text overrides the machine translation; background override is
-        // used verbatim; corners stay the background color (no glyph there).
         let t = styled(
             "machine",
             RegionStyle {
@@ -577,8 +720,6 @@ mod tests {
         assert_eq!(patch.dimensions(), (120, 40));
         assert_eq!(*patch.get_pixel(0, 0), Rgba([10, 20, 30, 255]));
 
-        // Rotation (either direction) lays text out swapped then rotates back to
-        // fill the region, so the returned patch still matches the region size.
         for rotate in [Rotate::Cw, Rotate::Ccw] {
             let rotated = styled(
                 "hello",
@@ -593,69 +734,10 @@ mod tests {
     }
 
     #[test]
-    fn exports_a_valid_pdf() {
-        // A minimal one-page source PDF to open + render.
-        let src = std::env::temp_dir().join("expat-junk-export-src.pdf");
-        let bytes = printpdf::PdfDocument::new("src")
-            .with_pages(vec![printpdf::PdfPage::new(
-                printpdf::Mm(210.0),
-                printpdf::Mm(297.0),
-                Vec::new(),
-            )])
-            .save(&printpdf::PdfSaveOptions::default(), &mut Vec::new());
-        std::fs::write(&src, bytes).unwrap();
-
-        let mut doc = Document::open(&src).expect("open source");
-        let id = doc.add_region(
-            0,
-            Rect {
-                x: 50.0,
-                y: 50.0,
-                w: 240.0,
-                h: 48.0,
-            },
-        );
-        let mut results = HashMap::new();
-        results.insert(
-            id,
-            Translated {
-                result: TranslationResult {
-                    source_text: "こんにちは世界".to_string(),
-                    translation: "Hello world, this is a longer line to exercise wrapping"
-                        .to_string(),
-                    alternatives: Vec::new(),
-                    explanation: None,
-                },
-                method: SourceMethod::TextLayer,
-                style: Default::default(),
-                settings: None,
-            },
-        );
-
-        let out = std::env::temp_dir().join("expat-junk-export-out.pdf");
-        export_raster(&doc, &results, &out).expect("export");
-        let written = std::fs::read(&out).expect("read output");
-        assert!(written.starts_with(b"%PDF"), "output is not a PDF");
-        assert!(
-            written.len() > 1000,
-            "output suspiciously small: {}",
-            written.len()
-        );
-
-        let _ = std::fs::remove_file(&src);
-        let _ = std::fs::remove_file(&out);
-    }
-}
-
-#[cfg(test)]
-mod orientation_test {
-    use super::*;
-    use crate::document::Document;
-
-    #[test]
-    fn export_is_not_vertically_flipped() {
+    fn image_export_preserves_orientation_and_bakes_translations() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("marker.png");
+        let out = dir.path().join("exported.pdf");
         let mut image = RgbaImage::from_pixel(595, 842, Rgba([255; 4]));
         for y in 0..84 {
             for x in 0..59 {
@@ -663,12 +745,30 @@ mod orientation_test {
             }
         }
         image.save(&src).unwrap();
-        let doc = Document::open(&src).unwrap();
+        let mut doc = Document::open(&src).unwrap();
+        let id = doc.add_region(
+            0,
+            Rect {
+                x: 100.0,
+                y: 100.0,
+                w: 200.0,
+                h: 50.0,
+            },
+        );
+        let results = HashMap::from([(
+            id,
+            styled(
+                "Translated",
+                RegionStyle {
+                    background: Some([0, 0, 250]),
+                    ..Default::default()
+                },
+            ),
+        )]);
 
-        let out = std::env::temp_dir().join("expat-junk-orient-out.pdf");
-        export_raster(&doc, &HashMap::new(), &out).unwrap();
+        export(&doc, &src, &results, &out).unwrap();
+        assert!(std::fs::read(&out).unwrap().starts_with(b"%PDF"));
 
-        // Re-render the exported PDF and confirm the marker is still at the top.
         let rendered = junk_libs_platen::render_pdf(&out, 1.0).unwrap();
         let img = &rendered[0].image;
         let (rw, rh) = (img.width(), img.height());
@@ -683,126 +783,277 @@ mod orientation_test {
             !(bottom_left[0] > 150 && bottom_left[1] < 100),
             "bottom-left is red — export is vertically flipped: {bottom_left:?}"
         );
-
-        let _ = std::fs::remove_file(&src);
-        let _ = std::fs::remove_file(&out);
+        let inside = img.get_pixel(110, 110);
+        assert!(
+            inside[2] > 180 && inside[0] < 80,
+            "overlay missing: {inside:?}"
+        );
     }
-}
-
-#[cfg(test)]
-mod vector_test {
-    use super::*;
-    use crate::document::{Document, Rect};
-    use crate::translate::TranslationResult;
-    use crate::translation::{SourceMethod, Translated};
 
     #[test]
-    fn vector_export_overlays_and_stays_valid() {
-        let src = std::env::temp_dir().join("expat-junk-vec-src.pdf");
-        let bytes = printpdf::PdfDocument::new("src")
-            .with_pages(vec![printpdf::PdfPage::new(
-                printpdf::Mm(210.0),
-                printpdf::Mm(297.0),
-                Vec::new(),
-            )])
-            .save(&printpdf::PdfSaveOptions::default(), &mut Vec::new());
-        std::fs::write(&src, bytes).unwrap();
-
+    fn transparent_png_composites_over_white_instead_of_black() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("transparent.png");
+        let out = dir.path().join("transparent.pdf");
+        // Fully transparent black pixels `[0, 0, 0, 0]` must sample as white paper.
+        let image = RgbaImage::from_pixel(200, 100, Rgba([0, 0, 0, 0]));
+        image.save(&src).unwrap();
         let mut doc = Document::open(&src).unwrap();
-        // A region near the top of the page (y small = near top).
         let id = doc.add_region(
             0,
             Rect {
-                x: 60.0,
-                y: 60.0,
-                w: 240.0,
+                x: 20.0,
+                y: 20.0,
+                w: 80.0,
+                h: 30.0,
+            },
+        );
+        let results = HashMap::from([(id, styled("Hi", RegionStyle::default()))]);
+        export(&doc, &src, &results, &out).unwrap();
+        let rendered = junk_libs_platen::render_pdf(&out, 1.0).unwrap();
+        let corner = rendered[0].image.get_pixel(5, 5);
+        assert!(
+            corner[0] > 240 && corner[1] > 240 && corner[2] > 240,
+            "transparent PNG exported as dark background: {corner:?}"
+        );
+    }
+
+    #[test]
+    fn vector_export_decrypts_owner_password_pdf() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("owner_locked.pdf");
+        let out = dir.path().join("decrypted_out.pdf");
+
+        let mut pdf = lopdf::Document::with_version("1.5");
+        let pages_id = pdf.new_object_id();
+        let font_id = pdf.add_object(lopdf::dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica"
+        });
+        let resources = lopdf::dictionary! {"Font" => lopdf::dictionary! {"F1" => font_id}};
+        let content = pdf.add_object(Stream::new(
+            Dictionary::new(),
+            b"BT /F1 10 Tf 20 20 Td (Protected) Tj ET\n".to_vec(),
+        ));
+        let page_id = pdf.add_object(lopdf::dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+            "Resources" => resources,
+            "Contents" => content,
+        });
+        pdf.objects.insert(
+            pages_id,
+            lopdf::dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }
+            .into(),
+        );
+        let catalog = pdf.add_object(lopdf::dictionary! {"Type" => "Catalog", "Pages" => pages_id});
+        pdf.trailer.set("Root", catalog);
+        pdf.trailer.set(
+            "ID",
+            Object::Array(vec![
+                Object::string_literal("0123456789abcdef"),
+                Object::string_literal("0123456789abcdef"),
+            ]),
+        );
+        let state = lopdf::encryption::EncryptionState::try_from(
+            lopdf::encryption::EncryptionVersion::V1 {
+                document: &pdf,
+                owner_password: "owner",
+                user_password: "",
+                permissions: lopdf::encryption::Permissions::all(),
+            },
+        )
+        .unwrap();
+        pdf.encrypt(&state).unwrap();
+        assert!(pdf.is_encrypted());
+        pdf.save(&src).unwrap();
+
+        let mut doc = Document::open(&src).unwrap();
+        let id = doc.add_region(
+            0,
+            Rect {
+                x: 20.0,
+                y: 20.0,
+                w: 80.0,
                 h: 40.0,
             },
         );
-        let mut results = HashMap::new();
-        results.insert(
+        let results = HashMap::from([(
             id,
-            Translated {
-                result: TranslationResult {
-                    source_text: "こんにちは".to_string(),
-                    translation: "Hello world overlay text".to_string(),
-                    alternatives: Vec::new(),
-                    explanation: None,
+            styled(
+                "Translated",
+                RegionStyle {
+                    background: Some([250, 0, 0]),
+                    ..Default::default()
                 },
-                method: SourceMethod::TextLayer,
-                style: Default::default(),
-                settings: None,
-            },
-        );
-
-        let out = std::env::temp_dir().join("expat-junk-vec-out.pdf");
-        export_vector(&doc, &src, &results, &out).expect("vector export");
-
-        // Valid PDF, re-loadable, page count preserved.
-        assert!(std::fs::read(&out).unwrap().starts_with(b"%PDF"));
-        assert_eq!(lopdf::Document::load(&out).unwrap().get_pages().len(), 1);
-
-        // Re-render and confirm the overlay (black text on white) landed near the
-        // TOP, not flipped to the bottom.
-        let rendered = junk_libs_platen::render_pdf(&out, 1.0).unwrap();
-        let img = &rendered[0].image;
-        let sx = img.width() as f32 / 595.0;
-        let sy = img.height() as f32 / 842.0;
-        let dark = |x0: f32, y0: f32, w: f32, h: f32| {
-            let mut n = 0;
-            for y in (y0 * sy) as u32..((y0 + h) * sy) as u32 {
-                for x in (x0 * sx) as u32..((x0 + w) * sx) as u32 {
-                    if x < img.width() && y < img.height() {
-                        let p = img.get_pixel(x, y);
-                        if p[0] < 100 && p[1] < 100 && p[2] < 100 {
-                            n += 1;
-                        }
-                    }
-                }
-            }
-            n
-        };
-        let top = dark(60.0, 60.0, 240.0, 40.0);
-        let bottom = dark(60.0, 842.0 - 100.0, 240.0, 40.0);
-        assert!(top > 0, "no overlay text rendered in the region");
-        assert!(
-            top > bottom,
-            "overlay appears flipped (top={top}, bottom={bottom})"
-        );
-
-        let _ = std::fs::remove_file(&src);
-        let _ = std::fs::remove_file(&out);
+            ),
+        )]);
+        export(&doc, &src, &results, &out).unwrap();
+        let exported = lopdf::Document::load(&out).unwrap();
+        assert!(!exported.is_encrypted());
+        assert!(exported.extract_text(&[1]).unwrap().contains("Protected"));
     }
-}
-
-#[cfg(test)]
-mod rerender_test {
-    use crate::document::Document;
 
     #[test]
-    fn rerender_page_increases_resolution() {
-        let src = std::env::temp_dir().join("expat-junk-rerender-src.pdf");
-        let bytes = printpdf::PdfDocument::new("src")
-            .with_pages(vec![printpdf::PdfPage::new(
-                printpdf::Mm(210.0),
-                printpdf::Mm(297.0),
-                Vec::new(),
-            )])
-            .save(&printpdf::PdfSaveOptions::default(), &mut Vec::new());
-        std::fs::write(&src, bytes).unwrap();
-
-        let doc = Document::open(&src).unwrap();
-        let base_w = doc.render_page(0, 2.0).unwrap().bitmap.width();
-
-        // Re-render at 4 px/pt; an A4 (595pt wide) should reach ~2380px.
-        let hi_w = doc.render_page(0, 4.0).unwrap().bitmap.width();
-        assert!(hi_w > base_w, "hi-res not larger: {hi_w} vs {base_w}");
-        let expected = (doc.pages[0].size.0 * 4.0) as u32;
-        assert!(
-            hi_w + 4 >= expected.min(4096),
-            "expected ~{expected}px wide, got {hi_w}"
+    fn page_geometry_resolves_indirect_mediabox_scalars() {
+        let mut pdf = lopdf::Document::with_version("1.5");
+        let pages_id = pdf.new_object_id();
+        let x0 = pdf.add_object(Object::Integer(10));
+        let y0 = pdf.add_object(Object::Real(20.5));
+        let x1 = pdf.add_object(Object::Integer(210));
+        let y1 = pdf.add_object(Object::Real(320.5));
+        let page_id = pdf.add_object(lopdf::dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![x0.into(), y0.into(), x1.into(), y1.into()],
+        });
+        pdf.objects.insert(
+            pages_id,
+            lopdf::dictionary! {"Type" => "Pages", "Kids" => vec![page_id.into()], "Count" => 1}
+                .into(),
         );
+        let geometry = PageGeometry::read(&pdf, page_id).unwrap();
+        assert_eq!(geometry.bounds, [10.0, 20.5, 210.0, 320.5]);
+        assert_eq!(geometry.displayed_size(), (200.0, 300.0));
+    }
 
-        let _ = std::fs::remove_file(&src);
+    #[test]
+    fn vector_export_combines_multiple_regions_into_one_overlay_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("multi.pdf");
+        let out = dir.path().join("multi_out.pdf");
+
+        let mut pdf = lopdf::Document::with_version("1.5");
+        let pages_id = pdf.new_object_id();
+        let content = pdf.add_object(Stream::new(Dictionary::new(), Vec::new()));
+        let page_id = pdf.add_object(lopdf::dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+            "Contents" => content,
+        });
+        pdf.objects.insert(
+            pages_id,
+            lopdf::dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }
+            .into(),
+        );
+        let catalog = pdf.add_object(lopdf::dictionary! {"Type" => "Catalog", "Pages" => pages_id});
+        pdf.trailer.set("Root", catalog);
+        pdf.save(&src).unwrap();
+
+        let mut doc = Document::open(&src).unwrap();
+        let r1 = doc.add_region(
+            0,
+            Rect {
+                x: 10.0,
+                y: 10.0,
+                w: 60.0,
+                h: 40.0,
+            },
+        );
+        let r2 = doc.add_region(
+            0,
+            Rect {
+                x: 110.0,
+                y: 110.0,
+                w: 60.0,
+                h: 40.0,
+            },
+        );
+        let results = HashMap::from([
+            (
+                r1,
+                styled(
+                    "One",
+                    RegionStyle {
+                        background: Some([250, 0, 0]),
+                        ..Default::default()
+                    },
+                ),
+            ),
+            (
+                r2,
+                styled(
+                    "Two",
+                    RegionStyle {
+                        background: Some([0, 0, 250]),
+                        ..Default::default()
+                    },
+                ),
+            ),
+        ]);
+        export(&doc, &src, &results, &out).unwrap();
+
+        let exported = lopdf::Document::load(&out).unwrap();
+        let exported_page_id = *exported.get_pages().values().next().unwrap();
+        // Contents should be [prefix, original, suffix, single_combined_overlay].
+        assert_eq!(exported.get_page_contents(exported_page_id).len(), 4);
+
+        let rendered = junk_libs_platen::render_pdf(&out, 1.0).unwrap();
+        let img = &rendered[0].image;
+        let p1 = img.get_pixel(15, 15);
+        let p2 = img.get_pixel(115, 115);
+        assert!(p1[0] > 200 && p1[2] < 40, "first region missing: {p1:?}");
+        assert!(p2[2] > 200 && p2[0] < 40, "second region missing: {p2:?}");
+    }
+
+    #[test]
+    fn user_password_encrypted_pdf_fails_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("user_locked.pdf");
+
+        let mut pdf = lopdf::Document::with_version("1.5");
+        let pages_id = pdf.new_object_id();
+        let page_id = pdf.add_object(lopdf::dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+        });
+        pdf.objects.insert(
+            pages_id,
+            lopdf::dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }
+            .into(),
+        );
+        let catalog = pdf.add_object(lopdf::dictionary! {"Type" => "Catalog", "Pages" => pages_id});
+        pdf.trailer.set("Root", catalog);
+        pdf.trailer.set(
+            "ID",
+            Object::Array(vec![
+                Object::string_literal("0123456789abcdef"),
+                Object::string_literal("0123456789abcdef"),
+            ]),
+        );
+        let state = lopdf::encryption::EncryptionState::try_from(
+            lopdf::encryption::EncryptionVersion::V1 {
+                document: &pdf,
+                owner_password: "owner",
+                user_password: "secret",
+                permissions: lopdf::encryption::Permissions::all(),
+            },
+        )
+        .unwrap();
+        pdf.encrypt(&state).unwrap();
+        pdf.save(&src).unwrap();
+
+        // Both opening (renderer) and decrypting with an empty user password fail cleanly.
+        let mut loaded = lopdf::Document::load(&src).unwrap();
+        assert!(loaded.is_encrypted());
+        assert!(loaded.decrypt("").is_err());
+        if let Ok(doc) = Document::open(&src) {
+            let out = dir.path().join("out.pdf");
+            assert!(export(&doc, &src, &HashMap::new(), &out).is_err());
+        }
     }
 }

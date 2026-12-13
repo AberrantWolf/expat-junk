@@ -47,22 +47,22 @@ impl TranslationCache {
 
     fn persist(&self) {
         let Some(path) = &self.path else { return };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         if let Ok(json) = serde_json::to_vec(&self.entries) {
-            let _ = crate::persistence::write(path, &json);
+            // Cached entries hold plaintext source and translated text from user
+            // documents; keep the cache file owner-only on Unix.
+            let _ = crate::persistence::write_private(path, &json);
         }
     }
 }
 
 /// Key every input actually sent to the backend. Vision requests always include
-/// pixels, even when a text layer or OCR hint is available.
+/// pixels, even when a text layer hint is available. `source_lang` is only
+/// hashed when it actually participated in the request (e.g. OCR source hint).
 pub fn key_request(
     provider: &str,
     model: &str,
     lang: &str,
-    source_lang: &str,
+    source_lang: Option<&str>,
     context: &str,
     text: Option<&str>,
     image: Option<&image::RgbaImage>,
@@ -75,7 +75,7 @@ pub fn key_request(
         |h| {
             for part in [
                 crate::translate::PROMPT_VERSION,
-                source_lang,
+                source_lang.unwrap_or(""),
                 context,
                 text.unwrap_or(""),
             ] {
@@ -130,22 +130,31 @@ mod tests {
         let b = image::RgbaImage::from_pixel(4, 4, image::Rgba([9, 2, 3, 255]));
         let key =
             |text, image, source| key_request("gemini", "m", "en", source, "", Some(text), image);
-        assert_eq!(key("hello", Some(&a), "eng"), key("hello", Some(&a), "eng"));
-        assert_ne!(key("hello", Some(&a), "eng"), key("hello", Some(&b), "eng"));
-        assert_ne!(key("hello", Some(&a), "eng"), key("hello", Some(&a), "jpn"));
-        assert_ne!(key("a b", None, "eng"), key("a\nb", None, "eng"));
-        assert_ne!(key("hello", None, "eng"), key("hello", Some(&a), "eng"));
-        assert_ne!(
-            key("hello", None, "eng"),
-            key_request("gemini", "m", "en", "eng", "form", Some("hello"), None)
+        assert_eq!(
+            key("hello", Some(&a), Some("en")),
+            key("hello", Some(&a), Some("en"))
         );
         assert_ne!(
-            key("hello", None, "eng"),
-            key_request("gemini", "n", "en", "eng", "", Some("hello"), None)
+            key("hello", Some(&a), Some("en")),
+            key("hello", Some(&b), Some("en"))
         );
         assert_ne!(
-            key("hello", None, "eng"),
-            key_request("gemini", "m", "ja", "eng", "", Some("hello"), None)
+            key("hello", Some(&a), Some("en")),
+            key("hello", Some(&a), Some("ja"))
+        );
+        assert_ne!(key("a b", None, None), key("a\nb", None, None));
+        assert_ne!(key("hello", None, None), key("hello", Some(&a), None));
+        assert_ne!(
+            key("hello", None, None),
+            key_request("gemini", "m", "en", None, "form", Some("hello"), None)
+        );
+        assert_ne!(
+            key("hello", None, None),
+            key_request("gemini", "n", "en", None, "", Some("hello"), None)
+        );
+        assert_ne!(
+            key("hello", None, None),
+            key_request("gemini", "m", "ja", None, "", Some("hello"), None)
         );
     }
 
@@ -161,5 +170,13 @@ mod tests {
         // A fresh instance reads the persisted entry back.
         let reloaded = TranslationCache::with_path(Some(path.clone()));
         assert_eq!(reloaded.get("k").unwrap().translation, "hello");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
     }
 }

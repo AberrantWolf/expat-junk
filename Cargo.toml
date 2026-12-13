@@ -2,6 +2,8 @@
 name = "expat-junk"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.92"
+description = "Translate selected PDF and image regions in place and export vector-preserving PDF overlays"
 license = "MIT OR Apache-2.0"
 
 [dependencies]
@@ -29,9 +31,6 @@ junk-libs-raster = { git = "https://github.com/AberrantWolf/junk-libs", rev = "a
 junk-libs-platen = { git = "https://github.com/AberrantWolf/junk-libs", rev = "a1ea376a4d53c7ec0c891a70311dc724a5804dcd" }
 leptess = { version = "0.14.0", optional = true }
 lopdf = "0.44.0"
-# `images` enables embedding rasters (from_dynamic_image takes raw RGBA, so no
-# format-decode feature is needed); drop the heavy default `html` stack.
-printpdf = { version = "0.11.3", default-features = false, features = ["images"] }
 reqwest = { version = "0.13.4", default-features = false, features = ["blocking", "json", "rustls"] }
 rfd = "0.17.2"
 serde = { version = "1.0.228", features = ["derive"] }
@@ -48,6 +47,10 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 # OCR for the text-API path (Google/DeepL/Kagi). Off by default because leptess
 # links the system Tesseract + Leptonica C libraries at build time.
 ocr = ["dep:leptess"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
 
 # Local co-development against a sibling junk-libs checkout: uncomment to build
 # expat-junk against your working copy instead of the pinned GitHub revision.

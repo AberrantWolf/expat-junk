@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::config::Backend;
+use crate::config::{Backend, Settings};
 use crate::document::{Document, Region, RegionId};
 use crate::translation::Translated;
 
@@ -78,32 +78,48 @@ impl Project {
                 .max(max_id.checked_add(1).context("region ids exhausted")?);
         }
         project.results.retain(|id, _| seen.contains(id));
-        anyhow::ensure!(
-            project.results.values().all(|t| t
-                .style
-                .size_pt
-                .is_none_or(|s| s.is_finite() && s > 0.0 && s <= 400.0)),
-            "invalid font size in project"
-        );
+        for translated in project.results.values_mut() {
+            if let Some(size) = translated.style.size_pt.as_mut() {
+                anyhow::ensure!(
+                    size.is_finite() && *size > 0.0,
+                    "invalid font size in project"
+                );
+                *size = size.clamp(4.0, 400.0);
+            }
+        }
         Ok(project)
+    }
+
+    pub fn settings(&self) -> Settings {
+        Settings {
+            backend: self.backend.clone(),
+            target_lang: self.target_lang.clone(),
+            context: self.context.clone(),
+            source_lang: self.source_lang.clone(),
+            reading_direction: self.reading_direction,
+        }
     }
 }
 
 /// Build the document for a loaded project: open the source and apply the saved
-/// regions. Returns an error if the source file can't be opened (e.g. moved).
-pub fn open_document(project: &Project) -> Result<Document> {
+/// regions. Returns an optional warning if the source file's bytes changed since
+/// the project was saved, instead of locking the user out of their translations.
+pub fn open_document(project: &Project) -> Result<(Document, Option<String>)> {
     let mut doc = Document::open(&project.source_path).with_context(|| {
         format!(
             "reopening source document {}",
             project.source_path.display()
         )
     })?;
-    if let Some(expected) = &project.source_fingerprint {
-        anyhow::ensure!(
-            expected == doc.source_fingerprint(),
-            "project source document has changed; restore the original source file"
-        );
-    }
+    let warning = project
+        .source_fingerprint
+        .as_deref()
+        .filter(|expected| *expected != doc.source_fingerprint())
+        .map(|_| {
+            "Warning: source document has changed since this project was saved; \
+             review region positions."
+                .to_string()
+        });
     for region in &project.regions {
         let page = doc
             .pages
@@ -111,27 +127,23 @@ pub fn open_document(project: &Project) -> Result<Document> {
             .context("project region refers to a missing page")?;
         let r = region.rect;
         anyhow::ensure!(
-            r.x >= 0.0
-                && r.y >= 0.0
+            r.x >= -0.1
+                && r.y >= -0.1
                 && r.x + r.w <= page.size.0 + 0.1
                 && r.y + r.h <= page.size.1 + 0.1,
             "project region falls outside its source page"
         );
     }
     doc.restore_regions(project.regions.clone(), project.next_region_id);
-    Ok(doc)
+    doc.clamp_regions();
+    Ok((doc, warning))
 }
 
 /// Assemble a [`Project`] from the current session state.
-#[allow(clippy::too_many_arguments)]
 pub fn build(
     source_path: PathBuf,
     current_page: usize,
-    source_lang: String,
-    reading_direction: junk_libs_platen::reading_order::Direction,
-    target_lang: String,
-    context: String,
-    backend: Backend,
+    settings: &Settings,
     doc: &Document,
     results: HashMap<RegionId, Translated>,
 ) -> Project {
@@ -140,11 +152,11 @@ pub fn build(
         source_path: std::fs::canonicalize(&source_path).unwrap_or(source_path),
         source_fingerprint: Some(doc.source_fingerprint().to_owned()),
         current_page,
-        source_lang,
-        reading_direction,
-        target_lang,
-        context,
-        backend,
+        source_lang: settings.source_lang.clone(),
+        reading_direction: settings.reading_direction,
+        target_lang: settings.target_lang.clone(),
+        context: settings.context.clone(),
+        backend: settings.backend.clone(),
         regions: doc.regions.clone(),
         next_region_id: doc.next_region_id(),
         results,
@@ -169,17 +181,7 @@ mod tests {
                 h: 20.0,
             },
         );
-        let project = build(
-            image,
-            0,
-            "eng".into(),
-            Default::default(),
-            "en".into(),
-            String::new(),
-            Backend::default(),
-            &doc,
-            HashMap::new(),
-        );
+        let project = build(image, 0, &Settings::default(), &doc, HashMap::new());
         let path = dir.join("session.expj");
         project.save(&path).unwrap();
         path
@@ -199,7 +201,8 @@ mod tests {
         std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
         let loaded = Project::load(&path).unwrap();
         assert!(loaded.context.is_empty());
-        let mut doc = open_document(&loaded).unwrap();
+        let (mut doc, warning) = open_document(&loaded).unwrap();
+        assert!(warning.is_none());
         let next = doc.add_region(
             0,
             Rect {
@@ -213,14 +216,31 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_changed_source_even_when_page_dimensions_match() {
+    fn warns_when_source_changed_without_locking_out_saved_work() {
         let dir = tempfile::tempdir().unwrap();
         let path = saved_project(dir.path());
         let loaded = Project::load(&path).unwrap();
         image::RgbaImage::from_pixel(100, 100, image::Rgba([255, 0, 0, 255]))
             .save(&loaded.source_path)
             .unwrap();
-        assert!(open_document(&loaded).is_err());
+        let (doc, warning) = open_document(&loaded).unwrap();
+        assert_eq!(doc.regions.len(), 1);
+        assert!(warning.is_some());
+    }
+
+    #[test]
+    fn tolerates_small_negative_edge_drift_and_clamps_regions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = saved_project(dir.path());
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        value["regions"][0]["rect"]["x"] = (-0.01).into();
+        value["regions"][0]["rect"]["y"] = (-0.01).into();
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let loaded = Project::load(&path).unwrap();
+        let (doc, _) = open_document(&loaded).unwrap();
+        assert_eq!(doc.regions[0].rect.x, 0.0);
+        assert_eq!(doc.regions[0].rect.y, 0.0);
     }
 
     #[test]
@@ -238,9 +258,42 @@ mod tests {
         invalid["regions"][0]["rect"]["w"] = (-1).into();
         std::fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
         assert!(Project::load(&path).is_err());
-        let mut missing = original;
+        let mut missing = original.clone();
         missing["regions"][0]["page"] = 50.into();
         std::fs::write(&path, serde_json::to_vec(&missing).unwrap()).unwrap();
         assert!(open_document(&Project::load(&path).unwrap()).is_err());
+
+        // Out-of-range positive font sizes are clamped rather than locking out the
+        // project; non-positive font sizes are still rejected.
+        let mut oversized_font = original;
+        let region_id = oversized_font["regions"][0]["id"]
+            .as_u64()
+            .unwrap()
+            .to_string();
+        oversized_font["results"][&region_id] = serde_json::json!({
+            "result": {
+                "source_text": "src",
+                "translation": "dst",
+                "alternatives": [],
+                "explanation": null
+            },
+            "method": "TextLayer",
+            "style": {
+                "text": null,
+                "rotate": "None",
+                "background": null,
+                "justify": "Left",
+                "bold": false,
+                "size_pt": 950.0
+            }
+        });
+        std::fs::write(&path, serde_json::to_vec(&oversized_font).unwrap()).unwrap();
+        let clamped = Project::load(&path).unwrap();
+        let style = &clamped.results[&clamped.regions[0].id].style;
+        assert_eq!(style.size_pt, Some(400.0));
+
+        oversized_font["results"][&region_id]["style"]["size_pt"] = 0.0.into();
+        std::fs::write(&path, serde_json::to_vec(&oversized_font).unwrap()).unwrap();
+        assert!(Project::load(&path).is_err());
     }
 }

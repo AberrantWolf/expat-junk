@@ -107,8 +107,8 @@ the `ocr` feature to extract text first.) DeepL API Free and Pro are also suppor
 implemented yet.
 
 **Add your key in the app** via **Settings → API key**. It's stored locally in
-`secrets.json` in your config dir (owner-only, never committed to git), and each
-provider gets its own key slot.
+`secrets.json` in your config dir (owner-only on Unix, never committed to git),
+and each provider gets its own key slot.
 
 **Or use an environment variable**, which overrides the stored key — handy for
 one-off runs:
@@ -128,8 +128,10 @@ source text; vision keys also include the image. Translation crops are rendered
 at a fixed source scale, so viewer zoom does not change their cache keys. Keys cover the model, languages,
 document context, and prompt version. **Re-translate** requests a fresh API
 result and preserves your presentation edits; it can incur provider charges.
-Bundled Noto fonts cover Japanese, Chinese, Korean, Arabic, Hebrew, Hindi, Thai,
-Vietnamese, Cyrillic and Latin. Preview and export share Unicode shaping, bidi
+Bundled Noto fonts cover Japanese, Korean, Arabic, Hebrew, Hindi, Thai,
+Vietnamese, Cyrillic and Latin (Chinese currently falls back to Noto Sans JP,
+so some Simplified/Traditional-only glyphs may be missing until dedicated
+Chinese fonts are bundled). Preview and export share Unicode shaping, bidi
 layout, combining-mark positioning, font fallback and line breaking, without
 requiring installed fonts.
 

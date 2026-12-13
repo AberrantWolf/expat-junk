@@ -1,1 +1,7 @@
 /target
+.DS_Store
+*.AppImage
+/Expat Junk.app
+/Expat-Junk-*
+/build.keychain
+/cert.p12

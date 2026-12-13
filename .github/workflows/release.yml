@@ -42,7 +42,11 @@ jobs:
         run: |
           PACKAGE_VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
           if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
-            PACKAGE_VERSION="${GITHUB_REF_NAME#v}"
+            TAG_VERSION="${GITHUB_REF_NAME#v}"
+            if [[ "$TAG_VERSION" != "$PACKAGE_VERSION" ]]; then
+              echo "::error::Tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${PACKAGE_VERSION}"
+              exit 1
+            fi
             ARTIFACT_VERSION="$GITHUB_REF_NAME"
           else
             ARTIFACT_VERSION="v${PACKAGE_VERSION}-test-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
@@ -119,7 +123,7 @@ jobs:
           cp "target/${{ matrix.target }}/release/expat-junk" "$APP/Contents/MacOS/"
           cp "assets/icon.icns" "$APP/Contents/Resources/AppIcon.icns"
           mkdir -p "$APP/Contents/Resources/Licenses"
-          cp THIRD-PARTY.md assets/fonts/*OFL.txt "$APP/Contents/Resources/Licenses/"
+          cp LICENSE-MIT LICENSE-APACHE THIRD-PARTY.md assets/fonts/*OFL.txt "$APP/Contents/Resources/Licenses/"
 
           # Substitute version into Info.plist
           sed "s/\${VERSION}/${PACKAGE_VERSION}/g" assets/Info.plist > "$APP/Contents/Info.plist"
@@ -192,7 +196,7 @@ jobs:
           cp "assets/expat-junk.desktop" "$APPDIR/"
           cp "assets/icon-256.png" "$APPDIR/expat-junk.png"
           mkdir -p "$APPDIR/usr/share/licenses/expat-junk"
-          cp THIRD-PARTY.md assets/fonts/*OFL.txt "$APPDIR/usr/share/licenses/expat-junk/"
+          cp LICENSE-MIT LICENSE-APACHE THIRD-PARTY.md assets/fonts/*OFL.txt "$APPDIR/usr/share/licenses/expat-junk/"
 
           # Create AppRun symlink
           ln -s usr/bin/expat-junk "$APPDIR/AppRun"
@@ -224,6 +228,8 @@ jobs:
           # self-contained, no DLL to ship alongside it.
           Copy-Item "target\${{ matrix.target }}\release\expat-junk.exe" "$GuiDir\"
           New-Item -ItemType Directory -Path "$GuiDir\Licenses"
+          Copy-Item "LICENSE-MIT" "$GuiDir\Licenses\"
+          Copy-Item "LICENSE-APACHE" "$GuiDir\Licenses\"
           Copy-Item "THIRD-PARTY.md" "$GuiDir\Licenses\"
           Copy-Item "assets\fonts\*OFL.txt" "$GuiDir\Licenses\"
           Compress-Archive -Path "$GuiDir\*" -DestinationPath "${GuiDir}.zip"

@@ -22,8 +22,9 @@ the rest, with no separately-licensed native component.
 
 The shared `junk-libs-text` renderer bundles Noto Sans, Noto Sans Arabic,
 Noto Sans Hebrew, Noto Sans Devanagari and Noto Sans Thai. Expat Junk additionally
-bundles Noto Sans KR for Hangul coverage and retains Noto Sans JP for Japanese
-and Chinese. All are licensed under SIL Open Font License 1.1. The exact notices
+bundles Noto Sans KR for Hangul coverage and Noto Sans JP for Japanese (and
+partial Han overlap for Chinese; dedicated Simplified/Traditional Chinese faces
+are not yet bundled). All are licensed under SIL Open Font License 1.1. The exact notices
 are copied into `assets/fonts/NotoSans*-OFL.txt` and included in release bundles.
 The fonts originate from the official [Google Fonts repository](https://github.com/google/fonts).
 

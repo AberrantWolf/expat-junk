@@ -1,19 +1,16 @@
 //! Host adapter between the shared `junk-libs-egui-docview` widget and our
 //! translation domain.
 //!
-//! The interactive page canvas (zoom/pan, draw/move/resize/delete regions) now
-//! lives in the `junk-libs-egui-docview` crate as `DocView`, driven by the
-//! `PageModel` our [`crate::document::Document`] implements. Everything
-//! translation-specific that the old in-repo viewer carried lives here instead:
-//! the per-region rendered-patch cache and the
-//! [`RegionOverlay`] that paints each translated region's styled patch over the
-//! page — the live, in-app preview of the export overlay. Fonts and shaping
-//! are shared with export through the GUI-independent text renderer.
+//! The interactive page canvas (zoom/pan, draw/move/resize/delete regions) lives
+//! in `junk-libs-egui-docview` as `DocView`, driven by the `PageModel` our
+//! [`crate::document::Document`] implements. This module owns the per-region
+//! rendered-patch cache and [`RegionOverlay`] that paints each translated
+//! region's styled patch over the page.
 //!
-//! The patch is rasterized with the **same** [`crate::export::render_region_patch`]
-//! the exporter uses, so the preview is faithful (edited text, rotation, bold,
-//! background override, alignment, size). Patches are cached per region and
-//! rebuilt only when the inputs that affect them change.
+//! For PDF documents, patches rasterize at the exact same print resolution
+//! ([`crate::export::vector_patch_geometry`]) used by `export_vector`, so line
+//! wrapping and auto-fit sizing in the live preview match the exported PDF at
+//! every zoom level (and zooming never invalidates cached patch textures).
 
 use std::collections::HashMap;
 
@@ -22,14 +19,12 @@ use image::Rgba;
 use junk_libs_egui_docview::{OverlayCtx, RegionOverlay};
 
 use crate::document::RegionId;
-use crate::export::render_region_patch;
+use crate::export::{render_region_patch, vector_patch_geometry};
 use crate::translation::{Justify, Rotate, Translated};
 
 /// Persistent GPU patch cache; shaping uses the same shared renderer as export.
 #[derive(Default)]
 pub struct TranslationOverlay {
-    /// Cached, GPU-uploaded translation patches keyed by region, rebuilt only when
-    /// a region's text/style/size changes.
     patches: HashMap<RegionId, CachedPatch>,
 }
 
@@ -39,50 +34,70 @@ impl TranslationOverlay {
         self.patches.clear();
     }
 
-    /// Borrow the overlay for one frame's render. `show` toggles whether patches
-    /// are drawn (false = show only the region boxes). Pass the current results.
+    /// Borrow the overlay for one frame's render.
     pub fn frame<'a>(
         &'a mut self,
         results: &'a HashMap<RegionId, Translated>,
         show: bool,
+        is_pdf: bool,
     ) -> TranslationFrame<'a> {
         TranslationFrame {
             results,
             show,
+            is_pdf,
             patches: &mut self.patches,
         }
     }
 
-    /// Drop cached patches whose regions no longer have a translation (deleted or
-    /// cleared), releasing their texture memory. Call after the frame renders.
+    /// Drop cached patches whose regions no longer have a translation or are not
+    /// on the active page, releasing their GPU texture memory without allocating.
     pub fn prune(
         &mut self,
         results: &HashMap<RegionId, Translated>,
-        visible: &std::collections::HashSet<RegionId>,
+        is_visible: impl Fn(RegionId) -> bool,
     ) {
         self.patches
-            .retain(|id, _| results.contains_key(id) && visible.contains(id));
+            .retain(|id, _| results.contains_key(id) && is_visible(*id));
     }
 }
 
-/// One region's rendered translation patch plus the inputs it was built from, so
-/// we can skip re-rendering when nothing relevant changed.
 struct CachedPatch {
     key: PatchKey,
     tex: egui::TextureHandle,
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Eq)]
 struct PatchKey {
     text: String,
     rotate: Rotate,
-    bg: [u8; 3],
+    bg_override: Option<[u8; 3]>,
     justify: Justify,
     bold: bool,
-    size_pt: Option<f32>,
-    w: u32,
-    h: u32,
-    scale: f32,
+    size_pt_bits: Option<u32>,
+    pos_bits: (u32, u32),
+    dims_px: (u32, u32),
+    scale_bits: u32,
+}
+
+impl PatchKey {
+    fn matches(
+        &self,
+        text: &str,
+        t: &Translated,
+        pos_bits: (u32, u32),
+        dims_px: (u32, u32),
+        scale_bits: u32,
+    ) -> bool {
+        self.text == text
+            && self.rotate == t.style.rotate
+            && self.bg_override == t.style.background
+            && self.justify == t.style.justify
+            && self.bold == t.style.bold
+            && self.size_pt_bits == t.style.size_pt.map(f32::to_bits)
+            && self.pos_bits == pos_bits
+            && self.dims_px == dims_px
+            && self.scale_bits == scale_bits
+    }
 }
 
 /// One frame's borrow of [`TranslationOverlay`] + the current results, wired into
@@ -90,6 +105,7 @@ struct PatchKey {
 pub struct TranslationFrame<'a> {
     results: &'a HashMap<RegionId, Translated>,
     show: bool,
+    is_pdf: bool,
     patches: &'a mut HashMap<RegionId, CachedPatch>,
 }
 
@@ -103,36 +119,39 @@ impl RegionOverlay for TranslationFrame<'_> {
             return false;
         };
         let pr = ctx.page_rect();
-        let scale = ctx.bitmap_scale();
-        let w_px = (pr.w * scale).round() as u32;
-        let h_px = (pr.h * scale).round() as u32;
+        let (w_px, h_px, patch_scale) = if self.is_pdf {
+            vector_patch_geometry(pr.w, pr.h)
+        } else {
+            let scale = ctx.bitmap_scale();
+            (
+                (pr.w * scale).round() as u32,
+                (pr.h * scale).round() as u32,
+                scale,
+            )
+        };
         if w_px == 0 || h_px == 0 {
             return false;
         }
 
-        // Background override, else the page color sampled around the region (lazy
-        // — only sampled when there's no override).
-        let bg = match t.style.background {
-            Some([r, g, b]) => Rgba([r, g, b, 255]),
-            None => {
-                let c = ctx.sample_background(pr);
-                Rgba([c[0], c[1], c[2], 255])
-            }
-        };
+        let text = t.display_text().trim();
+        let pos_bits = (pr.x.to_bits(), pr.y.to_bits());
+        let dims_px = (w_px, h_px);
+        let scale_bits = patch_scale.to_bits();
+        let cache_hit = self
+            .patches
+            .get(&id)
+            .is_some_and(|c| c.key.matches(text, t, pos_bits, dims_px, scale_bits));
 
-        let key = PatchKey {
-            text: t.display_text().trim().to_owned(),
-            rotate: t.style.rotate,
-            bg: [bg[0], bg[1], bg[2]],
-            justify: t.style.justify,
-            bold: t.style.bold,
-            size_pt: t.style.size_pt,
-            w: w_px,
-            h: h_px,
-            scale,
-        };
-        if self.patches.get(&id).map(|c| &c.key) != Some(&key) {
-            let patch = render_region_patch(w_px, h_px, bg, t, scale);
+        if !cache_hit {
+            // Only sample page pixels when rebuilding the patch on a cache miss.
+            let bg = match t.style.background {
+                Some([r, g, b]) => Rgba([r, g, b, 255]),
+                None => {
+                    let c = ctx.sample_background(pr);
+                    Rgba([c[0], c[1], c[2], 255])
+                }
+            };
+            let patch = render_region_patch(w_px, h_px, bg, t, patch_scale);
             let img = egui::ColorImage::from_rgba_unmultiplied(
                 [patch.width() as usize, patch.height() as usize],
                 patch.as_raw(),
@@ -142,8 +161,20 @@ impl RegionOverlay for TranslationFrame<'_> {
                 img,
                 egui::TextureOptions::LINEAR,
             );
+            let key = PatchKey {
+                text: text.to_owned(),
+                rotate: t.style.rotate,
+                bg_override: t.style.background,
+                justify: t.style.justify,
+                bold: t.style.bold,
+                size_pt_bits: t.style.size_pt.map(f32::to_bits),
+                pos_bits,
+                dims_px,
+                scale_bits,
+            };
             self.patches.insert(id, CachedPatch { key, tex });
         }
+
         if let Some(c) = self.patches.get(&id) {
             ctx.painter().image(
                 c.tex.id(),

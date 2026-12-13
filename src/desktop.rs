@@ -9,6 +9,19 @@ pub mod macos;
 
 type Waker = Arc<dyn Fn() + Send + Sync>;
 
+/// Outcome of parsing startup CLI arguments before launching the GUI.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StartupCommand {
+    /// Launch the GUI (any document paths have been queued in [`OpenRequests`]).
+    Run,
+    /// Print usage help and exit 0.
+    Help,
+    /// Print version and exit 0.
+    Version,
+    /// Print a CLI argument error to stderr and exit non-zero.
+    Error(String),
+}
+
 #[derive(Default)]
 struct Inbox {
     paths: Vec<PathBuf>,
@@ -36,22 +49,42 @@ impl OpenRequests {
         }
     }
 
-    pub fn startup_arguments(&self, arguments: impl IntoIterator<Item = OsString>) {
+    pub fn startup_arguments(
+        &self,
+        arguments: impl IntoIterator<Item = OsString>,
+    ) -> StartupCommand {
         let mut literal = false;
         let mut paths = Vec::new();
         for argument in arguments {
-            if !literal && argument == "--" {
-                literal = true;
-                continue;
-            }
-            // Older Finder launches can include a process serial number.
-            #[cfg(target_os = "macos")]
-            if !literal && argument.as_encoded_bytes().starts_with(b"-psn_") {
-                continue;
+            if !literal {
+                if argument == "--" {
+                    literal = true;
+                    continue;
+                }
+                if argument == "-h" || argument == "--help" {
+                    return StartupCommand::Help;
+                }
+                if argument == "-V" || argument == "--version" {
+                    return StartupCommand::Version;
+                }
+                // Older Finder launches can include a process serial number.
+                #[cfg(target_os = "macos")]
+                if argument.as_encoded_bytes().starts_with(b"-psn_") {
+                    continue;
+                }
+                let bytes = argument.as_encoded_bytes();
+                if bytes.len() > 1 && bytes[0] == b'-' {
+                    return StartupCommand::Error(format!(
+                        "unknown option '{}' (use `-- {}` to open a file starting with `-`, or `--help` for usage)",
+                        argument.to_string_lossy(),
+                        argument.to_string_lossy()
+                    ));
+                }
             }
             paths.push(PathBuf::from(argument));
         }
         self.request(paths);
+        StartupCommand::Run
     }
 
     pub fn set_waker(&self, waker: Waker) {
@@ -85,7 +118,10 @@ mod tests {
     fn launch_paths_survive_until_the_ui_attaches_and_os_requests_wake_it() {
         let requests = OpenRequests::default();
         let path = PathBuf::from("書類 with spaces.pdf");
-        requests.startup_arguments([OsString::from("--"), path.clone().into_os_string()]);
+        assert_eq!(
+            requests.startup_arguments([OsString::from("--"), path.clone().into_os_string()]),
+            StartupCommand::Run
+        );
         // Finder and argv may supply the same launch path.
         requests.request([path.clone()]);
         let wakes = Arc::new(AtomicUsize::new(0));
@@ -102,9 +138,45 @@ mod tests {
     }
 
     #[test]
+    fn cli_flags_help_version_unknown_and_double_dash_literals() {
+        let requests = OpenRequests::default();
+        assert_eq!(
+            requests.startup_arguments(["--help".into()]),
+            StartupCommand::Help
+        );
+        assert_eq!(
+            requests.startup_arguments(["-h".into()]),
+            StartupCommand::Help
+        );
+        assert_eq!(
+            requests.startup_arguments(["--version".into()]),
+            StartupCommand::Version
+        );
+        assert_eq!(
+            requests.startup_arguments(["-V".into()]),
+            StartupCommand::Version
+        );
+        assert!(matches!(
+            requests.startup_arguments(["--bogus".into()]),
+            StartupCommand::Error(_)
+        ));
+        assert_eq!(requests.take().unwrap(), None);
+
+        // After `--`, flag-like names are treated as literal file paths.
+        assert_eq!(
+            requests.startup_arguments(["--".into(), "--help".into()]),
+            StartupCommand::Run
+        );
+        assert_eq!(requests.take().unwrap(), Some(PathBuf::from("--help")));
+    }
+
+    #[test]
     fn multiple_files_are_reported_instead_of_silently_replacing_each_other() {
         let requests = OpenRequests::default();
-        requests.startup_arguments(["one.pdf".into(), "two.pdf".into()]);
+        assert_eq!(
+            requests.startup_arguments(["one.pdf".into(), "two.pdf".into()]),
+            StartupCommand::Run
+        );
         assert!(requests.take().is_err());
         assert_eq!(requests.take().unwrap(), None);
     }
@@ -115,7 +187,10 @@ mod tests {
         use std::os::unix::ffi::OsStringExt;
         let path = OsString::from_vec(b"document-\xff.pdf".to_vec());
         let requests = OpenRequests::default();
-        requests.startup_arguments([path.clone()]);
+        assert_eq!(
+            requests.startup_arguments([path.clone()]),
+            StartupCommand::Run
+        );
         assert_eq!(requests.take().unwrap(), Some(PathBuf::from(path)));
     }
 
@@ -123,7 +198,10 @@ mod tests {
     #[test]
     fn finder_process_argument_is_not_treated_as_a_document() {
         let requests = OpenRequests::default();
-        requests.startup_arguments(["-psn_0_12345".into(), "document.pdf".into()]);
+        assert_eq!(
+            requests.startup_arguments(["-psn_0_12345".into(), "document.pdf".into()]),
+            StartupCommand::Run
+        );
         assert_eq!(
             requests.take().unwrap(),
             Some(PathBuf::from("document.pdf"))

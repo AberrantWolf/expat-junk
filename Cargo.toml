@@ -29,7 +29,7 @@ junk-libs-egui-pdfdoc = { git = "https://github.com/AberrantWolf/junk-libs", rev
 junk-libs-text = { git = "https://github.com/AberrantWolf/junk-libs", rev = "a1ea376a4d53c7ec0c891a70311dc724a5804dcd" }
 junk-libs-raster = { git = "https://github.com/AberrantWolf/junk-libs", rev = "a1ea376a4d53c7ec0c891a70311dc724a5804dcd" }
 junk-libs-platen = { git = "https://github.com/AberrantWolf/junk-libs", rev = "a1ea376a4d53c7ec0c891a70311dc724a5804dcd" }
-leptess = { version = "0.14.0", optional = true }
+libloading = "0.8.9"
 lopdf = "0.44.0"
 reqwest = { version = "0.13.4", default-features = false, features = ["blocking", "json", "rustls"] }
 rfd = "0.17.2"
@@ -42,11 +42,6 @@ tempfile = "3.27.0"
 objc2 = "0.6.4"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSAppleEventDescriptor", "NSAppleEventManager", "NSArray", "NSData", "NSError", "NSNotification", "NSObject", "NSString", "NSURL", "objc2-core-services"] }
-
-[features]
-# OCR for the text-API path (Google/DeepL/Kagi). Off by default because leptess
-# links the system Tesseract + Leptonica C libraries at build time.
-ocr = ["dep:leptess"]
 
 [profile.release]
 lto = "thin"

@@ -73,9 +73,9 @@ jobs:
           key: ${{ matrix.target }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ matrix.target }}-cargo-registry-
 
-      # GUI-only, single binary `expat-junk`. The `ocr` feature stays off (it links
-      # system Tesseract/Leptonica at build time); PDF rendering is pure Rust
-      # (junk-libs-platen), so the default release build needs no extra native deps.
+      # GUI-only, single binary `expat-junk`. PDF rendering is pure Rust
+      # (junk-libs-platen) and optional Tesseract OCR loads `libtesseract`
+      # dynamically at runtime, so the release build needs no extra native deps.
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
 

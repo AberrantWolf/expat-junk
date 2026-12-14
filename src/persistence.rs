@@ -71,6 +71,9 @@ fn write_with_mode(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
         .unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent).context("creating destination directory")?;
 
+    #[cfg(not(unix))]
+    let _ = private;
+
     #[cfg(unix)]
     let desired_perms = {
         use std::os::unix::fs::PermissionsExt;

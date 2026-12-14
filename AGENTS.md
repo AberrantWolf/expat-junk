@@ -28,8 +28,8 @@ editing the translations, saving `.expj` projects, and exporting PDF overlays.
 
 `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, and
 `cargo test --locked` match CI. Add targeted regressions for behavior changes.
-The optional `ocr` feature needs system Tesseract/Leptonica and language data;
-the default build needs no native PDF renderer.
+Local OCR loads `libtesseract` dynamically at runtime (no build-time C/bindgen
+dependencies); the default build needs no native PDF renderer.
 
 Use `README.md` for user documentation and source/dependency code for current
 implementation details. Check provider documentation before changing APIs or

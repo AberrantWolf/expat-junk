@@ -727,7 +727,7 @@ impl App {
 
         let text = session.selected_region_text(id, self.settings.reading_direction);
         let uses_ocr =
-            ocr::AVAILABLE && matches!(self.settings.backend, Backend::TesseractText { .. });
+            ocr::is_available() && matches!(self.settings.backend, Backend::TesseractText { .. });
         if !text.trim().is_empty() {
             badge(ui, SourceMethod::TextLayer);
             ui.separator();
@@ -743,7 +743,7 @@ impl App {
             let note = if matches!(self.settings.backend, Backend::GeminiVision { .. }) {
                 "No text layer — the region image is sent directly to the vision model."
             } else {
-                "No text layer — build with `--features ocr` to OCR locally, \
+                "No text layer — install Tesseract (libtesseract + language data) to OCR locally, \
                  or switch to Gemini (vision)."
             };
             ui.label(note);

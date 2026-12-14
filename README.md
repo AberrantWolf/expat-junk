@@ -102,8 +102,8 @@ preserved. You can edit the model under Settings. Gemini returns alternatives
 and notes. **Google Cloud Translation**
 (v2) is also supported: pick it under **Settings → Provider**. (It needs the
 Cloud Translation API enabled on your project plus an API key. Because it
-translates *text*, it works on digital PDFs directly; image/scanned pages need
-the `ocr` feature to extract text first.) DeepL API Free and Pro are also supported (Free keys end in `:fx`). Kagi is not
+translates *text*, it works on digital PDFs directly; image/scanned pages use
+local Tesseract OCR when installed.) DeepL API Free and Pro are also supported (Free keys end in `:fx`). Kagi is not
 implemented yet.
 
 **Add your key in the app** via **Settings → API key**. It's stored locally in
@@ -172,29 +172,23 @@ previous settings are marked in the panel and included in **Translate all**.
 ## 🔡 Optional: local OCR (Tesseract)
 
 Digital PDFs carry a text layer, so expat-junk can read the source text directly.
-For **images and scanned PDFs** (no text layer), you can enable local Tesseract
-OCR to recover the source text:
+For **images and scanned PDFs** (no text layer) when using a text-only provider
+(Google/DeepL), expat-junk loads `libtesseract` dynamically at runtime via its C
+API — no extra build flags, C headers, or Leptonica/bindgen dependencies needed.
 
-```bash
-cargo build --features ocr
-cargo run --features ocr
-```
+Install Tesseract and the language data for each OCR **source** language you
+need (e.g. `jpn`, `deu`), then select that language in settings:
 
-This links the system Tesseract + Leptonica libraries at build time, so install
-them first. On **Arch / CachyOS**:
+- **Ubuntu / Debian / Kubuntu:** `sudo apt install libtesseract5 tesseract-ocr-eng` (plus e.g. `tesseract-ocr-jpn`)
+- **Arch / CachyOS:** `sudo pacman -S tesseract tesseract-data-eng` (plus e.g. `tesseract-data-jpn`)
+- **macOS (Homebrew):** `brew install tesseract tesseract-lang`
+- **Windows:** install Tesseract (e.g. UB-Mannheim installer or `winget install UB-Mannheim.TesseractOCR`)
 
-```bash
-sudo pacman -S leptonica tesseract tesseract-data-eng clang
-```
+If `libtesseract` is in a non-standard location, point `EXPAT_JUNK_TESSERACT_LIB`
+at the shared library path.
 
-Add a `tesseract-data-<lang>` package for each OCR **source** language you need
-(e.g. `tesseract-data-jpn`, `tesseract-data-deu`), and set the source language
-in your settings (a Tesseract code, e.g. `jpn`). On other distributions, install
-the equivalent `leptonica`, `tesseract` (with dev headers), the language data,
-and `clang` (for bindgen).
-
-> Without the `ocr` feature the app still builds and runs fine — no-text-layer
-> regions just send the image straight to the vision model.
+> Without Tesseract installed the app still builds and runs fine — no-text-layer
+> regions just send the image straight to Gemini (vision).
 
 ---
 

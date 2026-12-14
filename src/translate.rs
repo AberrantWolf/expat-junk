@@ -250,8 +250,8 @@ impl Translator for TesseractText {
         // path is text-in/text-out and needs no image.
         let Some(source) = req.source_text.map(str::trim).filter(|s| !s.is_empty()) else {
             return Err(NoTextInRegion(
-                "no source text to translate: this region has no text layer — enable the \
-                 `ocr` feature to read it, or use “Gemini (vision)” which reads the image",
+                "no source text to translate: this region has no text layer — install Tesseract \
+                 (and its language data) to read it, or use “Gemini (vision)” which reads the image",
             )
             .into());
         };

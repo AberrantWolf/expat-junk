@@ -170,7 +170,6 @@ pub(crate) fn composite_over_white(img: &mut image::RgbaImage) {
 }
 
 /// Composite an RGBA image over opaque white into a packed 24-bit RGB buffer.
-#[cfg(any(feature = "ocr", test))]
 pub(crate) fn rgba_to_white_rgb(image: &image::RgbaImage) -> Vec<u8> {
     let mut rgb = Vec::with_capacity((image.width() * image.height() * 3) as usize);
     for p in image.pixels() {
